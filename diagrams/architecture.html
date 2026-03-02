@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>B2B Transfer Backend — Architecture</title>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f8f9fa;
+      color: #1b1b1f;
+      padding: 40px;
+    }
+    h1 {
+      font-size: 24px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    .subtitle {
+      color: #666;
+      font-size: 14px;
+      margin-bottom: 40px;
+    }
+    .section {
+      background: white;
+      border: 1px solid #e9ecef;
+      border-radius: 12px;
+      padding: 32px;
+      margin-bottom: 32px;
+      box-shadow: 0 1px 4px rgba(0,0,0,.06);
+    }
+    h2 {
+      font-size: 16px;
+      font-weight: 600;
+      color: #495057;
+      text-transform: uppercase;
+      letter-spacing: .05em;
+      margin-bottom: 24px;
+      padding-bottom: 12px;
+      border-bottom: 2px solid #e9ecef;
+    }
+    .mermaid {
+      display: flex;
+      justify-content: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>B2B Transfer Backend — Step 1 Architecture</h1>
+  <p class="subtitle">FastAPI · SQLAlchemy 2.0 async · Alembic · Pydantic v2 · MockBankClient / Plaid</p>
+
+  <div class="section">
+    <h2>API Flow</h2>
+    <div class="mermaid">
+flowchart TD
+    Client["🖥️ API Client\n(curl / SDK)"]
+
+    subgraph MW["Middleware — per request"]
+        Auth["🔑 Auth\nBearer token → HMAC-SHA256\nlookup org in api_keys"]
+        Idem["🔁 Idempotency-Key\nheader enforcement"]
+    end
+
+    subgraph Routes["FastAPI Routes"]
+        R1["POST /v1/invoices"]
+        R2["GET  /v1/invoices/{id}"]
+        R3["POST /v1/bank-accounts"]
+        R4["GET  /v1/transfers/{id}"]
+        R5["POST /webhooks/bank\n(HMAC-SHA256 body verify)"]
+    end
+
+    subgraph Services["Service Layer"]
+        IS["invoice_service\ncreate_invoice() · get_invoice()"]
+        TS["transfer_service\ninitiate_bank_pull()\nsettle_bank_pull()"]
+        BS["bank_service\nget_bank_client() factory\nenv: BANK_ADAPTER"]
+        LS["ledger_service\nDEBIT org_bank / CREDIT fbo"]
+        ES["event_service\nappend_event()"]
+    end
+
+    subgraph Bank["Bank Integration"]
+        Mock["MockBankClient\nDev — instant PROCESSING"]
+        Plaid["PlaidBankClient\nACH via Plaid API\nasyncio.to_thread()"]
+    end
+
+    subgraph DB["PostgreSQL — b2b_transfer"]
+        direction LR
+        T2[("api_keys")]
+        T3[("bank_accounts")]
+        T4[("invoices")]
+        T5[("transfers")]
+        T6[("ledger_entries")]
+        T7[("events")]
+    end
+
+    Client -->|"Authorization: Bearer sk_test_..."| Auth
+    Auth --> R1 & R2 & R3 & R4
+    Client -->|"X-Bank-Signature: sha256=..."| R5
+
+    R1 --> Idem --> IS --> TS
+    R2 --> IS
+    R3 --> T3
+    R4 --> TS
+
+    TS --> BS
+    BS -->|"BANK_ADAPTER=mock"| Mock
+    BS -->|"BANK_ADAPTER=plaid"| Plaid
+
+    TS --> LS & ES
+    R5 -->|"match external_ref"| TS
+
+    Auth -.->|"lookup"| T2
+    IS -.->|"read/write"| T4
+    TS -.->|"read/write"| T5
+    LS -.->|"2 rows"| T6
+    ES -.->|"append"| T7
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Invoice → Settlement Sequence</h2>
+    <div class="mermaid">
+sequenceDiagram
+    participant C as API Client
+    participant A as Auth Middleware
+    participant I as invoice_service
+    participant T as transfer_service
+    participant B as MockBankClient
+    participant L as ledger_service
+    participant E as event_service
+    participant DB as PostgreSQL
+
+    C->>A: POST /v1/invoices<br/>Bearer token + Idempotency-Key
+    A->>DB: SELECT api_keys WHERE key_hash = ?
+    DB-->>A: org {id, status=ACTIVE}
+
+    I->>DB: INSERT invoices (status=PENDING)
+    I->>T: initiate_bank_pull(invoice_id, amount)
+
+    T->>DB: INSERT transfers (status=INITIATED)
+    T->>E: append_event("bank_pull.initiated")
+    E->>DB: INSERT events
+
+    T->>B: initiate_pull(amount, idempotency_key)
+    B-->>T: PullResult {external_ref, PROCESSING}
+
+    T->>DB: UPDATE transfers → PROCESSING + external_ref
+    T->>L: write_bank_pull_entries()
+    L->>DB: INSERT ledger_entries ×2<br/>DEBIT ORG_BANK + CREDIT FBO
+    T->>DB: UPDATE invoices → PROCESSING
+    T->>E: append_event("bank_pull.processing")
+    E->>DB: INSERT events
+
+    T-->>C: 201 {invoice + transfer + ledger_entries + events}
+
+    Note over C,DB: Bank settlement webhook (async, T+1 ACH / instant mock)
+
+    C->>A: POST /webhooks/bank<br/>X-Bank-Signature: sha256=...
+    Note over A: HMAC-SHA256 verify — no API key
+    A->>T: settle_bank_pull(external_ref)
+    T->>DB: UPDATE transfers → SETTLED, settled_at=NOW()
+    T->>DB: UPDATE invoices → SETTLED
+    T->>E: append_event("bank_pull.settled")
+    E->>DB: INSERT events
+    T-->>C: 200 {received: true}
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Data Model (ER)</h2>
+    <div class="mermaid">
+erDiagram
+    organizations ||--o{ api_keys : has
+    organizations ||--o{ bank_accounts : has
+    organizations ||--o{ invoices : owns
+    organizations ||--o{ transfers : owns
+    bank_accounts ||--o{ invoices : "pulled from"
+    invoices ||--o{ transfers : triggers
+    transfers ||--o{ ledger_entries : "double-entry"
+    transfers ||--o{ events : logs
+    invoices ||--o{ events : logs
+
+    organizations {
+        string id PK
+        string name
+        string status "PENDING_KYB or ACTIVE"
+    }
+    api_keys {
+        string id PK
+        string org_id FK
+        string key_hash "HMAC-SHA256"
+        datetime last_used_at
+    }
+    bank_accounts {
+        string id PK
+        string org_id FK
+        string account_number "masked ****1234"
+        string external_id "Plaid token"
+        string status "PENDING or VERIFIED"
+    }
+    invoices {
+        string id PK
+        string org_id FK
+        string external_ref "caller idempotency ref"
+        decimal amount "Numeric(18,6)"
+        string status "PENDING to SETTLED"
+        json recipient_bank_details
+    }
+    transfers {
+        string id PK
+        string invoice_id FK
+        string step "BANK_PULL etc"
+        string status "INITIATED to SETTLED"
+        string idempotency_key "SHA256(invoice_id:step)"
+        string external_ref "bank transfer ID"
+        datetime settled_at
+    }
+    ledger_entries {
+        string id PK
+        string transfer_id FK
+        string account_type "ORG_BANK or FBO"
+        string direction "DEBIT or CREDIT"
+        decimal amount "Numeric(18,6)"
+    }
+    events {
+        string id PK
+        string transfer_id FK
+        string invoice_id FK
+        string type "bank_pull.initiated etc"
+        json payload
+        datetime created_at
+    }
+    </div>
+  </div>
+
+  <script>
+    mermaid.initialize({ startOnLoad: true, theme: 'neutral', flowchart: { curve: 'basis' } });
+  </script>
+</body>
+</html>
